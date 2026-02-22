@@ -1,10 +1,13 @@
-import pprint
+import dataclasses
+import queue
+import threading
 
+import numpy as np
+import cv2
 import usb.core
 import usb.util
 
 INTERFACES_TO_GRAB = ["Video"]
-GRABBED_INTERFACES = []
 
 INTERFACE_TO_READ_FROM = 3  # todo make detection of it by endpoints
 
@@ -34,91 +37,221 @@ def get_device_state(dev):
     )
 
 
-# Idea:
-# Spin two threads + main
-# One thread solly for decoding and displaying the frame
-# Second thread for getting the data out of the device and sending the frame to the first thread once we reach the end
-# main thread to monitor user input
-# I did have one thing like that with UDP streamer
+@dataclasses.dataclass(frozen=True)
+class OpenIrisDeviceDTO:
+    serial_number: str
+    device_handle: usb.core.Device
+
+
+@dataclasses.dataclass(frozen=True)
+class FrameData:
+    data: bytes
+    serial_number: str
+
+
+class DeviceManager:
+    def __init__(
+        self,
+        serial_number: str,
+        device: usb.core.Device,
+        out_queue: queue.Queue,
+        cancellation_event: threading.Event,
+    ):
+        self.serial_number = serial_number
+        self.device = device
+        self.out_queue = out_queue
+        self.image_queue = queue.Queue()
+        self.cancellation_event = cancellation_event
+        self.uvc_reader_thread = None
+        self.frame_processing_thread = None
+        self.grabbed_interfaces = []
+
+    def _display_device_configuration(self):
+        resp = self.device.get_active_configuration()
+        print("Device Configuration:")
+        print("=" * 10)
+        print(resp)
+        print("=" * 10)
+
+    def _display_device_state(self):
+        device_state = get_device_state(self.device)
+        print(f"CDC: {device_state[0]}")
+        print(f"CDC Data: {device_state[1]}")
+        print(f"Video 1: {device_state[2]}")
+        print(f"Video 2: {device_state[3]}")
+
+    def _setup_device_interfaces(self):
+        for dev_config in self.device:
+            for interface in dev_config:
+                interface_name = str(interface)
+                if any(
+                    [
+                        desired_interface in interface_name
+                        for desired_interface in INTERFACES_TO_GRAB
+                    ]
+                ) and self.device.is_kernel_driver_active(interface.bInterfaceNumber):
+                    print(
+                        f"Grabbing {interface.bInterfaceNumber} for {self.serial_number}"
+                    )
+                    self.device.detach_kernel_driver(interface.bInterfaceNumber)
+                    usb.util.claim_interface(self.device, interface.bInterfaceNumber)
+                    self.grabbed_interfaces.append(interface.bInterfaceNumber)
+
+    def _perform_uvc_handshake(self):
+        # get ctrl transfer 0xA1, get_cur, probe control, vs interface, packet size
+        # bmRequestType: 0xA1 (Device-to-Host, Class, Interface)
+        print("First handshake")
+        response = self.device.ctrl_transfer(
+            CONTROL_INTERFACE, GET_CUR, PROBE_CONTROL, VS_INTERFACE, VS_PACKET_SIZE
+        )
+        print("First handshake done, we got: ", response.tobytes().hex())
+
+        # 2. SET_CUR Probe: Send it back to 'negotiate'
+        # bmRequestType: 0x21 (Host-to-Device, Class, Interface)
+        second_response = self.device.ctrl_transfer(
+            0x21, SET_CUR, PROBE_CONTROL, VS_INTERFACE, response
+        )
+        print("Second handshake done, we got: ", second_response)
+
+        # 3. SET_CUR Commit: Tell the device to start its things
+        self.device.ctrl_transfer(
+            0x21, SET_CUR, PROBE_COMMIT_CONTROL, VS_INTERFACE, response
+        )
+        print("Stream Committed.")
+
+    def setup_board(self):
+        print("Setting up the board, initial board state:")
+        self._display_device_configuration()
+        self._display_device_state()
+        self._setup_device_interfaces()
+        print("Interfaces claimed, current device state")
+        self._display_device_state()
+        self._perform_uvc_handshake()
+
+    def _read_uvc_data(self):
+        while True:
+            if self.cancellation_event.is_set():
+                break
+
+            video_endpoint = self.device[0][(INTERFACE_TO_READ_FROM, 0)][0]
+            try:
+                data = self.device.read(video_endpoint.bEndpointAddress, 64)  # 4096
+                self.image_queue.put(item=data)
+            except Exception as e:
+                print(
+                    f"Encountered problem while reading data from device: {self.serial_number}"
+                )
+                print(e)
+                continue
+
+    def _process_uvc_data(self):
+        # 2,0 - start B
+        # 2,1 - Start A
+        # 2,2 - End B
+        # 2,3 - End A
+
+        frames = {"B": b"", "A": b""}
+
+        while True:
+            if self.cancellation_event.is_set():
+                break
+
+            uvc_data = bytes(self.image_queue.get())
+            print(
+                f"HLE={uvc_data[0]:#04x} BFH={uvc_data[1]:#04x} raw={uvc_data[:12].hex()}"
+            )
+
+            header_index = int(f"{uvc_data[0]}{uvc_data[1]}")
+            if header_index == 21 or header_index == 23:
+                frame_index = "A"
+            if header_index == 20 or header_index == 22:
+                frame_index = "B"
+
+            header_length = uvc_data[0]  # HLE field as UVC header is variable
+            bytes_to_check = uvc_data[header_length:]
+            frames[frame_index] += bytes_to_check
+            SOI = frames[frame_index].find(b"\xff\xd8")
+            EOI = frames[frame_index].find(b"\xff\xd9")
+
+            if SOI != -1 and EOI != -1:
+                if SOI > EOI:
+                    # somehow we got a stale SOI, discard it
+                    frames[frame_index] = frames[frame_index][EOI + 2 :]
+                else:
+                    jpg_data = frames[frame_index][SOI : EOI + 2]
+                    frames[frame_index] = frames[frame_index][EOI + 2 :]
+                    frame_to_send = FrameData(
+                        data=jpg_data,
+                        serial_number=self.serial_number,
+                    )
+                    self.out_queue.put(frame_to_send)
+
+    def start(self):
+        self.setup_board()
+        self.uvc_reader_thread = threading.Thread(target=self._read_uvc_data)
+        self.frame_processing_thread = threading.Thread(target=self._process_uvc_data)
+
+        self.uvc_reader_thread.start()
+        self.frame_processing_thread.start()
+
+    def stop(self):
+        self.uvc_reader_thread.join()
+        self.frame_processing_thread.join()
+        for interface in self.grabbed_interfaces[::-1]:
+            usb.util.release_interface(self.device, interface)
+            self.device.attach_kernel_driver(interface)
+        usb.util.dispose_resources(self.device)
+
+
+def find_devices() -> dict[str, OpenIrisDeviceDTO]:
+    devices = usb.core.find(find_all=True, idVendor=0x303A, idProduct=0x8000)
+    found_devices = {}
+    for device in devices:
+        found_devices[device.serial_number] = OpenIrisDeviceDTO(
+            serial_number=device.serial_number,
+            device_handle=device,
+        )
+
+    return found_devices
 
 
 def main():
-    dev = usb.core.find(idVendor=0x303A, idProduct=0x8000)
-    if dev is None:
-        raise ValueError("Device not found")
+    devices = find_devices()
+    print(devices)
 
-    device_state = get_device_state(dev)
-    print(
-        f"Initial device state: \n CDC: {device_state[0]}, \n CDC Data: {device_state[1]}, \n video0: {device_state[2]}, \n video1: {device_state[3]} \n"
-    )
+    device_managers: list[DeviceManager] = []
+    out_queue = queue.Queue()
+    cancellation_event = threading.Event()
 
-    for dev_config in dev:
-        for interface in dev_config:
-            interface_name = str(interface)
-            if any(
-                [
-                    desired_interface in interface_name
-                    for desired_interface in INTERFACES_TO_GRAB
-                ]
-            ) and dev.is_kernel_driver_active(interface.bInterfaceNumber):
-                print(f"Grabbing {interface.bInterfaceNumber}")
-                dev.detach_kernel_driver(interface.bInterfaceNumber)
-                usb.util.claim_interface(dev, interface.bInterfaceNumber)
-                GRABBED_INTERFACES.append(interface.bInterfaceNumber)
+    for serial_number, deviceDTO in devices.items():
+        cv2.namedWindow(serial_number)
 
-    device_state = get_device_state(dev)
-    print(
-        f"Device state after grabbing: \n CDC: {device_state[0]}, \n CDC Data: {device_state[1]}, \n video0: {device_state[2]}, \n video1: {device_state[3]} \n"
-    )
+        device_managers.append(
+            DeviceManager(
+                serial_number=serial_number,
+                device=deviceDTO.device_handle,
+                out_queue=out_queue,
+                cancellation_event=cancellation_event,
+            )
+        )
 
-    resp = dev.get_active_configuration()
-    print("=" * 10)
-    print(resp)
-    print("=" * 10)
+    for device_manager in device_managers:
+        device_manager.start()
 
-    # get ctrl transfer 0xA1, get_cur, probe control, vs interface, packet size
-    # bmRequestType: 0xA1 (Device-to-Host, Class, Interface)
-    print("First handshake")
-    response = dev.ctrl_transfer(
-        CONTROL_INTERFACE, GET_CUR, PROBE_CONTROL, VS_INTERFACE, VS_PACKET_SIZE
-    )
-    print("First handshake done, we got: ", response.tobytes().hex())
-
-    # 2. SET_CUR Probe: Send it back to 'negotiate'
-    # bmRequestType: 0x21 (Host-to-Device, Class, Interface)
-    second_response = dev.ctrl_transfer(
-        0x21, SET_CUR, PROBE_CONTROL, VS_INTERFACE, response
-    )
-    print("Second handshake done, we got: ", second_response)
-
-    # 3. SET_CUR Commit: Tell the device to start its things
-    dev.ctrl_transfer(0x21, SET_CUR, PROBE_COMMIT_CONTROL, VS_INTERFACE, response)
-    print("Stream Committed.")
-
-    uvc_data = []
-    tries = 500
-    video_endpoint = dev[0][(3, 0)][0]
-    for attempt in range(tries):
+    while True:
         try:
-            data = dev.read(video_endpoint.bEndpointAddress, 4096)
-            pprint.pprint(data)
-            uvc_data.append(data)
+            image = out_queue.get()
+            i = cv2.imdecode(
+                np.frombuffer(image.data, dtype=np.uint8), cv2.IMREAD_COLOR
+            )
+            cv2.imshow(image.serial_number, i)
+            if cv2.waitKey(1) & 0xFF == ord("q"):
+                cancellation_event.set()
+                for device_manager in device_managers:
+                    device_manager.stop()
+                break
         except Exception as e:
-            print(e)
-            continue
-
-    print("Since we're done, let's return the control to the kernel \n")
-
-    for interface in GRABBED_INTERFACES[::-1]:
-        usb.util.release_interface(dev, interface)
-        dev.attach_kernel_driver(interface)
-
-    device_state = get_device_state(dev)
-    print(
-        f"Device state after returning control: \n CDC: {device_state[0]}, \n CDC Data: {device_state[1]}, \n video0: {device_state[2]}, \n video1: {device_state[3]} \n"
-    )
-
-    usb.util.dispose_resources(dev)
+            print(f"Main loop exception: {e}")
 
 
 if __name__ == "__main__":
