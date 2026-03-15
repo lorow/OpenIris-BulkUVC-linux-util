@@ -90,6 +90,7 @@ source = { virtual = "." }
 dependencies = [
     { name = "opencv-python" },
     { name = "pyusb" },
+    { name = "v4l2-python3" },
 ]
 
 [package.dev-dependencies]
@@ -101,7 +102,17 @@ dev = [
 requires-dist = [
     { name = "opencv-python", specifier = ">=4.13.0.92" },
     { name = "pyusb", specifier = ">=1.3.1" },
+    { name = "v4l2-python3", specifier = ">=0.3.5" },
 ]
 
 [package.metadata.requires-dev]
 dev = [{ name = "ruff", specifier = ">=0.15.0" }]
+
+[[package]]
+name = "v4l2-python3"
+version = "0.3.5"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/7a/d3/fa1e69c4f1902772e385660008d0b6f7108cc6de1365cc2aea680d34af2a/v4l2-python3-0.3.5.tar.gz", hash = "sha256:e7e24739c1816d64a82929b81781ada4e5640974157a39585ad2e02dfdb102fd", size = 26696, upload-time = "2024-08-27T12:50:40.791Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/5e/1b/cb6083c07c8e87d657069526cfb09a8203af7a83e6d4445a943cc90523d0/v4l2_python3-0.3.5-py3-none-any.whl", hash = "sha256:5a6f88c0b5101dd11c6093599adb75d0d42179cf8e9789925f201338294c1f54", size = 22624, upload-time = "2024-08-27T12:50:38.876Z" },
+]

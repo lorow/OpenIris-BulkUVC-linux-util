@@ -6,6 +6,8 @@ import numpy as np
 import cv2
 import usb.core
 import usb.util
+import fcntl
+import v4l2
 
 INTERFACES_TO_GRAB = ["Video"]
 
@@ -21,6 +23,24 @@ PROBE_CONTROL = 0x01 << 8
 PROBE_COMMIT_CONTROL = 0x02 << 8
 VS_INTERFACE = 3
 VS_PACKET_SIZE = 34
+
+def open_loopback(device="/dev/video10", width=240, height=240):
+    fd = open(device, "wb", buffering=0)
+    cap = v4l2.v4l2_capability()
+    fcntl.ioctl(fd, v4l2.VIDIOC_QUERYCAP, cap)
+    fmt = v4l2.v4l2_format()
+    fmt.type = v4l2.V4L2_BUF_TYPE_VIDEO_OUTPUT
+    fmt.fmt.pix.width = width
+    fmt.fmt.pix.height = height
+    fmt.fmt.pix.pixelformat = v4l2.V4L2_PIX_FMT_MJPEG
+    fmt.fmt.pix.field = v4l2.V4L2_FIELD_NONE
+    fmt.fmt.pix.colorspace = v4l2.V4L2_COLORSPACE_JPEG
+    fcntl.ioctl(fd, v4l2.VIDIOC_S_FMT, fmt)
+    return fd
+
+
+def push_frame(fd, jpg_bytes):
+    fd.write(jpg_bytes)
 
 
 def get_device_state(dev):
@@ -157,9 +177,8 @@ class DeviceManager:
                 break
 
             uvc_data = bytes(self.image_queue.get())
-            print(
-                f"HLE={uvc_data[0]:#04x} BFH={uvc_data[1]:#04x} raw={uvc_data[:12].hex()}"
-            )
+            if not uvc_data:
+                continue
 
             header_index = int(f"{uvc_data[0]}{uvc_data[1]}")
             if header_index == 21 or header_index == 23:
@@ -195,8 +214,17 @@ class DeviceManager:
         self.frame_processing_thread.start()
 
     def stop(self):
-        self.uvc_reader_thread.join()
-        self.frame_processing_thread.join()
+        self.uvc_reader_thread.join(timeout=2.0)
+        self.frame_processing_thread.join(timeout=2.0)
+        print("stopping")
+
+        # to stop the stream
+        self.device.set_interface_altsetting(2, alternate_setting=0)
+        video_endpoint = self.device[0][(INTERFACE_TO_READ_FROM, 0)][0]
+        video_endpoint.clear_halt()
+        # we did ask nicely
+        self.device.reset()
+
         for interface in self.grabbed_interfaces[::-1]:
             usb.util.release_interface(self.device, interface)
             self.device.attach_kernel_driver(interface)
@@ -216,6 +244,7 @@ def find_devices() -> dict[str, OpenIrisDeviceDTO]:
 
 
 def main():
+    loopback_camera = open_loopback("/dev/video10")
     devices = find_devices()
     print(devices)
 
@@ -241,10 +270,14 @@ def main():
     while True:
         try:
             image = out_queue.get()
-            i = cv2.imdecode(
-                np.frombuffer(image.data, dtype=np.uint8), cv2.IMREAD_COLOR
-            )
+            np_byte_array = np.frombuffer(image.data, dtype=np.uint8)
+            i = cv2.imdecode(np_byte_array, cv2.IMREAD_COLOR)
             cv2.imshow(image.serial_number, i)
+            try:
+                push_frame(loopback_camera, image.data)
+            except Exception as e:
+                print(e)
+
             if cv2.waitKey(1) & 0xFF == ord("q"):
                 cancellation_event.set()
                 for device_manager in device_managers:
