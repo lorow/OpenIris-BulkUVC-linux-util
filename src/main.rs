@@ -1,6 +1,7 @@
 use nusb::descriptors::ConfigurationDescriptor;
 use nusb::transfer::{Bulk, ControlIn, ControlOut, ControlType, In, Recipient, TransferError};
 use nusb::{DeviceInfo, list_devices};
+use std::collections::HashMap;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -41,6 +42,7 @@ struct Device {
     pub device_handle: DeviceInfo,
     pub claimed_interfaces: Vec<nusb::Interface>,
     frame_channel: Option<mpsc::Sender<Frame>>,
+    temp_frame_storage: HashMap<u8, Vec<u8>>,
 }
 
 impl Device {
@@ -50,6 +52,7 @@ impl Device {
             device_handle,
             claimed_interfaces: Vec::new(),
             frame_channel: None,
+            temp_frame_storage: HashMap::new(),
         }
     }
 
@@ -227,7 +230,7 @@ impl Device {
             .map_err(|e| eprintln!("Failed to restart device with error: {}", e));
     }
 
-    pub async fn run(&self, cancellation_token: CancellationToken) {
+    pub async fn run(&mut self, cancellation_token: CancellationToken) {
         // all of this can be a separate function, I think
         let reader_interface = self.claimed_interfaces.iter().find(|interface| {
             let interface_descriptor = interface.descriptor().unwrap();
@@ -260,28 +263,98 @@ impl Device {
             tokio::select! {
                 _ = cancellation_token.cancelled() => {return},
                 completion = reader_endpoint.next_complete() => {
-                     println!(
-                        "[RUN] [{}] got data: {:#?}",
-                        self.serial_number, completion.buffer
-                    );
                     if let Err(e) = completion.status {eprintln!("Transfer failed: {}", e);}
+                    self.process_usb_data(&completion).await;
                     reader_endpoint.submit(completion.buffer);
                 }
             }
         }
-
-        // schedule the reads here
-        // then start a loop that awaits the response
-        // processes it
-        // and send out to v4l2
     }
 
-    async fn process_usb_data(usb_data: Vec<u8>, serial_number: &String) -> Frame {
-        // todo implement
-        Frame {
-            serial_number: serial_number.clone(),
-            data: vec![],
+    async fn process_usb_data(&mut self, usb_data: &nusb::transfer::Completion) {
+        if usb_data.buffer.is_empty() {
+            println!("[RUN] No USB data available");
+            return;
         }
+
+        let first_bytes = &usb_data.buffer[0..2];
+        // 0 => Frame A
+        // 1 => Frame B
+
+        // there's a bug where we only get one frame and nothing else then, find out why
+        match first_bytes {
+            [2, 1] => {
+                self.temp_frame_storage
+                    .entry(0)
+                    .or_default()
+                    .extend_from_slice(&usb_data.buffer[2..]);
+            }
+            [2, 3] => {
+                println!("[RUN] A END detected");
+                self.temp_frame_storage
+                    .entry(0)
+                    .or_default()
+                    .extend_from_slice(&usb_data.buffer[2..]);
+
+                // we should be fine to panic here, after all if we don't have a channel
+                // we can't send anything
+                let send_result = self
+                    .frame_channel
+                    .as_ref()
+                    .unwrap()
+                    .send(Frame {
+                        serial_number: self.serial_number.clone(),
+                        data: self.temp_frame_storage.entry(0).or_default().clone(),
+                    })
+                    .await;
+
+                match send_result {
+                    Ok(_) => {}
+                    Err(err) => {
+                        println!("Send B result: {}", err);
+                    }
+                }
+
+                self.temp_frame_storage.entry(0).insert_entry(Vec::new());
+            }
+            [2, 0] => {
+                self.temp_frame_storage
+                    .entry(1)
+                    .or_default()
+                    .extend_from_slice(&usb_data.buffer[2..]);
+            }
+            [2, 2] => {
+                println!("[RUN] B END detected");
+                self.temp_frame_storage
+                    .entry(1)
+                    .or_default()
+                    .extend_from_slice(&usb_data.buffer[2..]);
+
+                // we should be fine to panic here, after all if we don't have a channel
+                // we can't send anything
+                let send_result = self
+                    .frame_channel
+                    .as_ref()
+                    .unwrap()
+                    .send(Frame {
+                        serial_number: self.serial_number.clone(),
+                        data: self.temp_frame_storage.entry(1).or_default().clone(),
+                    })
+                    .await;
+
+                match send_result {
+                    Ok(_) => {}
+                    Err(err) => {
+                        println!("Send B result: {}", err);
+                    }
+                }
+
+                self.temp_frame_storage.entry(1).insert_entry(Vec::new());
+            }
+            _ => {
+                eprintln!("[RUN] Unknown frame type: {:?}", first_bytes);
+            }
+        };
     }
 }
 
@@ -323,9 +396,19 @@ async fn run_device(
 }
 
 async fn submit_to_v4l2(
-    frame_channel: mpsc::Receiver<Frame>,
+    mut frame_channel: mpsc::Receiver<Frame>,
     cancellation_token: CancellationToken,
 ) {
+    loop {
+        tokio::select! {
+            _ = cancellation_token.cancelled() => {return},
+            data = frame_channel.recv() => {
+                if let Some(frame) = data {
+                    println!("Got data for {} with {:?}",frame.serial_number, frame.data)
+                }
+            }
+        }
+    }
 }
 
 #[tokio::main]
